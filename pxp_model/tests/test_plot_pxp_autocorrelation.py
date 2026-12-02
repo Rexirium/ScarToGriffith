@@ -15,6 +15,48 @@ from ..plot_pxp_autocorrelation import M_INDICES, fit_decay_models, main, plot_a
 
 
 class AutocorrelationPlotTest(unittest.TestCase):
+    def test_reads_both_directions_from_new_scan_and_labels_xx_outputs(self):
+        from ..pxp_autocorrelation_scan import run_point
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("pxp_model.plot_pxp_autocorrelation.M_INDICES", (0,)):
+            path = run_point(4, 0, .2, [.5], [0., .1, .3, 1.], directory)
+            with np.load(path, allow_pickle=False) as data:
+                for direction in ("zz", "xx"):
+                    fig, fits, temperature = plot_autocorrelation(
+                        directory, L=4, direction=direction, xscale="linear", yscale="linear",
+                        fitting=False)
+                    try:
+                        self.assertEqual((fits, temperature), ([], .5))
+                        self.assertIn(direction.upper(), fig._suptitle.get_text())
+                        for ax, observable in zip(fig.axes, ("local", "average")):
+                            np.testing.assert_allclose(ax.lines[0].get_ydata(),
+                                                       data[f"{observable}_imaginary_time_{direction}"][:, 0])
+                    finally:
+                        plt.close(fig)
+            output = Path(directory) / "figures"
+            with patch("sys.argv", ["plot", "--data-dir", directory, "--L", "4", "--direction", "xx",
+                                    "--output-dir", str(output)]):
+                main()
+            self.assertTrue((output / "pxp_autocorrelation_xx_T=0.5_L=4.png").is_file())
+            with (output / "pxp_autocorrelation_fits_xx_T=0.5_L=4.csv").open() as stream:
+                self.assertEqual({row["direction"] for row in csv.DictReader(stream)}, {"xx"})
+
+    def test_legacy_direction_cannot_be_mislabeled(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("pxp_model.plot_pxp_autocorrelation.M_INDICES", (0,)):
+            size_dir = Path(directory) / "L=4"
+            size_dir.mkdir()
+            path = size_dir / "autocorrelation_L=4_m_index=0000.npz"
+            for saved_direction, requested in (("zz", "xx"), ("xx", "zz")):
+                np.savez(path, L=4, m=.2, temperatures=[.5], imaginary_times=[[.1], [1.]],
+                         direction=saved_direction, local_imaginary_time=[[.5], [.2]],
+                         average_imaginary_time=[[.1], [.05]])
+                with self.assertRaisesRegex(ValueError, "No saved"):
+                    plot_autocorrelation(directory, L=4, direction=requested)
+            with self.assertRaisesRegex(ValueError, "direction"):
+                plot_autocorrelation(directory, direction="yy")
+
     def test_selects_known_exponential_and_power_law(self):
         tau = np.geomspace(.1, 100., 80)
         for model, values, amplitude, parameter in (

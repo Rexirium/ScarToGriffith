@@ -53,7 +53,7 @@ class ScanSchedulingTest(unittest.TestCase):
                 f'sizes = {sizes}\nworkers = {workers}\nthreads = 1\n'
                 f'memory_gib = {memory_gib}\n'
                 'ms = [0.0, 0.1, 0.2]\ntemperatures = [1.0]\n'
-                'real_times = [0.0]\nimaginary_times = [0.0]\n', encoding="utf-8",
+                'imaginary_times = [0.0]\n', encoding="utf-8",
             )
             with patch.dict(os.environ, {}, clear=True), \
                  patch.object(sys, "argv", ["scan", "--config", str(config)]), \
@@ -156,7 +156,7 @@ class MemoryStartupTest(unittest.TestCase):
                 config_path = Path(directory) / "scan.toml"
                 config_path.write_text(
                     f'sizes = [{L}]\nms = [0.0]\ntemperatures = [1.0]\n'
-                    'real_times = [0.0]\nimaginary_times = [0.0]\n' + budget,
+                    'imaginary_times = [0.0]\n' + budget,
                     encoding="utf-8",
                 )
                 stderr = io.StringIO()
@@ -178,7 +178,7 @@ class MemoryStartupTest(unittest.TestCase):
                 config_path = Path(directory) / "scan.toml"
                 config_path.write_text(
                     'sizes = [4]\nms = [0.0]\ntemperatures = [1.0]\n'
-                    'real_times = [0.0]\nimaginary_times = [0.0]\n', encoding="utf-8",
+                    'imaginary_times = [0.0]\n', encoding="utf-8",
                 )
                 completed = Future()
                 completed.set_result(Path("result.npz"))
@@ -188,7 +188,8 @@ class MemoryStartupTest(unittest.TestCase):
                     executor.return_value.__enter__.return_value.submit.return_value = completed
                     scan.main()
                 executor.return_value.__enter__.return_value.submit.assert_called_once()
-                output_dir = executor.return_value.__enter__.return_value.submit.call_args.args[-1]
+                call = executor.return_value.__enter__.return_value.submit.call_args
+                output_dir = call.args[-1]
                 self.assertRegex(output_dir.name, r"^\d{8}_\d{6}$")
 
     def test_empty_rank_needs_no_memory_budget_or_pool(self):
@@ -196,7 +197,7 @@ class MemoryStartupTest(unittest.TestCase):
             config_path = Path(directory) / "scan.toml"
             config_path.write_text(
                 'sizes = [4]\nms = [0.0]\ntemperatures = [1.0]\n'
-                'real_times = [0.0]\nimaginary_times = [0.0]\n', encoding="utf-8",
+                'imaginary_times = [0.0]\n', encoding="utf-8",
             )
             run = Path(directory) / "data" / "autocorrelation" / "empty"
             with patch.dict(os.environ, {}, clear=True):

@@ -12,7 +12,8 @@ from ..pxp_autocorrelation import (
     connected_autocorrelation, average_connected_autocorrelation, local_connected_autocorrelation,
     _momentum_eigensystems, _thermal_log_weights, _uniform_connected, _spectral_correlation,
     _eigenbasis_product, _magnetization_in_eigenbasis, _full_ensemble, _local_from_average,
-    _momentum_z_shift, prepare_time_grid,
+    _momentum_z_shift, _momentum_x_shift, prepare_time_grid,
+    connected_autocorrelation_both_times,
 )
 from ..pxp_basis import pxp_basis_1d
 from ..pxp_spectrum import build_hamiltonian
@@ -28,6 +29,110 @@ def full_matrices(L, m):
     z = np.array([[2 * ((int(s) >> j) & 1) - 1 for s in full.states]
                   for j in range(L)])
     return full, H, z
+
+
+def projected_x(full):
+    """Project each Pauli bit flip onto the full blockade basis."""
+    return np.array([
+        full.states[:, None] == (full.states[None, :] ^ (1 << (full.N - 1 - j)))
+        for j in range(full.N)
+    ], dtype=float)
+
+
+class PXPXXAutocorrelationTest(unittest.TestCase):
+    def test_fourier_x_matches_explicit_projection_in_every_momentum_pair(self):
+        for L in (2, 3, 5, 6):
+            full = pxp_basis_1d(L)
+            x = projected_x(full)
+            bases = [pxp_basis_1d(L, kblock=k) for k in range(L)]
+            projectors = [basis.get_proj(np.complex128).toarray()[2**L - 1 - full.states]
+                          for basis in bases]
+            for k, source in enumerate(bases):
+                for target_k, target in enumerate(bases):
+                    if not source.Ns or not target.Ns:
+                        continue
+                    q = target_k - k
+                    phases = np.exp(2j * np.pi * q * np.arange(L) / L) / L
+                    operator = np.einsum("j,jab->ab", phases, x)
+                    expected = projectors[target_k].conj().T @ operator @ projectors[k]
+                    with self.subTest(L=L, k=k, target_k=target_k):
+                        actual = _momentum_x_shift(source, target, np.eye(source.Ns), q)
+                        np.testing.assert_allclose(actual, expected, atol=2e-14)
+
+    def test_xx_connected_traces_match_full_space_matrix_exponentials(self):
+        temperatures = [0., .3, 1.2, np.inf]
+        times = np.array([.4, 0., -.2])
+        for L, m in ((2, 0.), (3, .2), (5, -.3), (6, .2)):
+            full, H, _ = full_matrices(L, m)
+            x = projected_x(full)
+            energies, vectors = eigh(H)
+            for imaginary in (False, True):
+                actual = connected_autocorrelation(
+                    L, m, temperatures, times, imaginary, direction="xx",
+                )
+                expected = np.zeros((2, len(times), len(temperatures)), complex)
+                for column, T in enumerate(temperatures):
+                    if T == 0:
+                        rho = np.outer(vectors[:, 0], vectors[:, 0].conj())
+                    else:
+                        rho = expm(-(H - energies[0] * np.eye(len(energies))) / T)
+                        rho /= np.trace(rho)
+                    for row, t in enumerate(times):
+                        if imaginary and T > 0:
+                            t = t / times.max() / (2 * T)
+                        s = 1 if imaginary else 1j
+                        left, right = expm(s * t * H), expm(-s * t * H)
+                        for index, observables in enumerate(([x.mean(axis=0)], x)):
+                            expected[index, row, column] = sum(
+                                np.trace(rho @ left @ A @ right @ A) - np.trace(rho @ A)**2
+                                for A in observables
+                            ) / len(observables)
+                    # Projected X squared counts flippable sites, rather than identity.
+                    p = np.array([[(int(state) & (1 << (L - 1 - j))) == 0
+                                   for state in full.states] for j in range(L)])
+                    flippable = (p[-1] & p[1]).astype(float)
+                    equal_time = np.trace(rho @ np.diag(flippable)) - np.trace(rho @ x[0])**2
+                    self.assertAlmostEqual(actual[1][1, column], equal_time, places=12)
+                with self.subTest(L=L, m=m, imaginary=imaginary):
+                    np.testing.assert_allclose(actual, expected, atol=3e-12)
+                    for function, baseline in zip(
+                            (average_connected_autocorrelation, local_connected_autocorrelation), actual):
+                        np.testing.assert_allclose(
+                            function(L, m, temperatures, times, imaginary, direction="xx"),
+                            baseline, atol=3e-12,
+                        )
+
+    def test_zero_field_uniform_x_is_conserved(self):
+        L = 6
+        _, H, _ = full_matrices(L, 0.)
+        energies = eigh(H, eigvals_only=True)
+        temperatures = np.array([0., .5, np.inf])
+        weights = np.exp(_thermal_log_weights(energies, temperatures))
+        mean = energies @ weights
+        variance = np.sum(weights * (energies[:, None] - mean)**2, axis=0) / L**2
+        for imaginary in (False, True):
+            actual = average_connected_autocorrelation(
+                L, 0., temperatures, [0., .5, 100.], imaginary, direction="xx",
+            )
+            np.testing.assert_allclose(actual, np.tile(variance, (3, 1)), atol=2e-14)
+
+    def test_direction_validation_and_empty_xx_grids_skip_ed(self):
+        with patch("pxp_model.pxp_autocorrelation._momentum_eigensystems") as diagonalize:
+            for function in (connected_autocorrelation, average_connected_autocorrelation,
+                             local_connected_autocorrelation, connected_autocorrelation_both_times):
+                extra = ([],) if function is connected_autocorrelation_both_times else ()
+                for direction in ("yy", "XX", "x", None, 1, ["xx"]):
+                    with self.subTest(function=function.__name__, direction=direction):
+                        with self.assertRaisesRegex(ValueError, "direction"):
+                            function(4, .2, .5, [], *extra, direction=direction)
+                result = function(4, .2, [.5, 0.], [], *extra, direction="xx")
+                if function is connected_autocorrelation_both_times:
+                    result = result[0] + result[1]
+                if isinstance(result, np.ndarray):
+                    result = (result,)
+                for array in result:
+                    self.assertEqual(array.shape, (0, 2))
+            diagonalize.assert_not_called()
 
 
 class SpectralBatchTest(unittest.TestCase):

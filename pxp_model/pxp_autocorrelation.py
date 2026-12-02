@@ -1,10 +1,12 @@
-"""Full-ensemble connected Z correlations for the periodic PXP chain.
+"""Full-ensemble connected ZZ or XX correlations for the periodic PXP chain.
 
 All functions use rho = exp(-H/T)/Z over the FULL PXP-constrained space.
-average_connected_autocorrelation measures M = (sum_j Z_j)/L;
-local_connected_autocorrelation measures the site-averaged local Z_j trace.
+direction="zz" (default) uses A_j=Z_j; "xx" uses A_j=P_{j-1} X_j P_{j+1}.
+average_connected_autocorrelation measures M = (sum_j A_j)/L;
+local_connected_autocorrelation measures the site-averaged local A_j trace.
 connected_autocorrelation returns both, sharing a single set of eigensystems.
 connected_autocorrelation_both_times shares eigensystems across real/imaginary time.
+imaginary_connected_autocorrelations shares eigensystems across ZZ and XX.
 All momentum sectors, including both parities, enter the partition function.
 Pauli and Hamiltonian conventions follow pxp_spectrum.py.
 Calculation functions are silent; the scan script reports task progress.
@@ -60,13 +62,15 @@ def prepare_time_grid(Ts, ts, imaginary=False):
     return temperatures, times
 
 
-def _validate_inputs(L, m, Ts, ts, imaginary):
+def _validate_inputs(L, m, Ts, ts, imaginary, direction):
     """Shared public argument validation and temperature/time conversion."""
     if (not isinstance(L, (int, np.integer)) or isinstance(L, (bool, np.bool_))
             or not 2 <= L <= 32):
         raise ValueError("L must be an integer between 2 and 32")
     if np.ndim(m) != 0 or not np.isrealobj(m) or not np.isfinite(m):
         raise ValueError("m must be a finite real scalar")
+    if not isinstance(direction, str) or direction not in ("zz", "xx"):
+        raise ValueError("direction must be 'zz' or 'xx'")
     return prepare_time_grid(Ts, ts, imaginary)
 
 
@@ -165,6 +169,14 @@ def _momentum_z_shift(source, target, vectors, q):
     return operator @ vectors
 
 
+def _momentum_x_shift(source, target, vectors, q):
+    """Apply L^-1 sum_j exp(2 pi i q j/L) P_{j-1} X_j P_{j+1}."""
+    L = source.N
+    ops = [["x", [j], np.exp(2j * np.pi * q * j / L) / L] for j in range(L)]
+    shifted = target.Op_shift_sector(source, ops, vectors, dtype=np.complex128)
+    return shifted.reshape(target.Ns, vectors.shape[1])
+
+
 def _spectral_correlation(energies, intermediate_energies, strengths,
                           log_weights, times, imaginary):
     """Sum w_n |A_rn|^2 exp(s t (E_n-E_r)) with query-batched real GEMM.
@@ -228,7 +240,7 @@ def _spectral_correlation(energies, intermediate_energies, strengths,
     return result
 
 
-def _uniform_connected(sectors, log_weights, times, imaginary):
+def _uniform_connected(sectors, log_weights, times, imaginary, direction="zz"):
     """Correlate delta M: off-diagonal transitions plus global diagonal variance.
 
     Only the diagonal depends on the temperature-dependent global mean.
@@ -246,8 +258,13 @@ def _uniform_connected(sectors, log_weights, times, imaginary):
         if not energies.size or not np.any(np.isfinite(logs)):
             continue
         multiplicity = 1 if (2 * k) % L == 0 else 2
-        # Real diagonal M gives identical real diagonals and |M_nr|^2 for V*.
-        observable = _magnetization_in_eigenbasis(basis, vectors)
+        # Real-space M is real, so conjugate sectors have the same strengths.
+        if direction == "zz":
+            observable = _magnetization_in_eigenbasis(basis, vectors)
+        else:
+            observable = _eigenbasis_product(
+                vectors, _momentum_x_shift(basis, basis, vectors, 0),
+            )
         diagonals.append(observable.diagonal().real.copy())
         weights.append(multiplicity * np.exp(logs))
         strengths = np.abs(observable)
@@ -267,10 +284,11 @@ def _uniform_connected(sectors, log_weights, times, imaginary):
     return result + variance
 
 
-def _local_from_average(sectors, logs, times, imaginary, average):
+def _local_from_average(sectors, logs, times, imaginary, average, direction="zz"):
     """Add q!=0 pair orbits with global Gibbs weights; leave average unchanged."""
     L = len(sectors)
     result = average.copy()
+    shift = _momentum_z_shift if direction == "zz" else _momentum_x_shift
     # Canonical pairs start in the nonconjugated half of the momentum sectors.
     for k, (source, energies, vectors, _) in enumerate(sectors[:(L + 1) // 2]):
         if not energies.size:
@@ -286,7 +304,7 @@ def _local_from_average(sectors, logs, times, imaginary, average):
                     (np.any(np.isfinite(logs[k])) or np.any(np.isfinite(logs[target_k])))):
                 continue
             q = target_k - k
-            shifted = _momentum_z_shift(source, target, vectors, q)
+            shifted = shift(source, target, vectors, q)
             strengths = np.abs(_eigenbasis_product(
                 target_vectors, shifted, target_conjugated)).T
             del shifted
@@ -306,24 +324,25 @@ def _connected_for_grids(L, m, temperatures, grids):
     sectors = logs = None
     results = []
     # shortcut: Recompute operators per domain; share them if profiling warrants it.
-    for times, imaginary in grids:
+    for times, imaginary, direction in grids:
         if not times.size:
             empty = np.empty((0, temperatures.size), dtype=float if imaginary else complex)
             results.append((empty, empty.copy()))
             continue
         if sectors is None:
             sectors, logs = _full_ensemble(L, m, temperatures)
-        average = _uniform_connected(sectors, logs, times, imaginary)
-        local = _local_from_average(sectors, logs, times, imaginary, average)
+        average = _uniform_connected(sectors, logs, times, imaginary, direction)
+        local = _local_from_average(sectors, logs, times, imaginary, average, direction)
         results.append((average, local))
     return tuple(results)
 
 
-def average_connected_autocorrelation(L, m, Ts, ts, imaginary=False):
+def average_connected_autocorrelation(L, m, Ts, ts, imaginary=False, *, direction="zz"):
     """Return <M(t) M(0)> - <M>^2 in the full constrained Gibbs ensemble.
 
-    M = sum_j Z_j/L is the average Pauli magnetization. The thermal trace
-    includes ALL momentum sectors and both parities, rather than only k=0,p=+.
+    M = sum_j A_j/L, with A_j=Z_j for ZZ and the projected Pauli X_j for XX.
+    The thermal trace includes ALL momentum sectors and both parities,
+    rather than only k=0,p=+.
 
     Parameters
     ----------
@@ -346,6 +365,9 @@ def average_connected_autocorrelation(L, m, Ts, ts, imaginary=False):
         False: M(t) = exp(i H t) M exp(-i H t).
         True: M(tau) = exp(H tau) M exp(-H tau), in units hbar=k_B=1.
         Negative input times can leave the thermal interval and overflow.
+    direction : {"zz", "xx"}, optional
+        Defaults to "zz". For "xx", A_j = P_{j-1} X_j P_{j+1} in the
+        constrained space, with Pauli normalization (no factor of 1/2).
 
     Returns
     -------
@@ -373,30 +395,31 @@ def average_connected_autocorrelation(L, m, Ts, ts, imaginary=False):
     >>> C.shape
     (3, 3)
     """
-    temperatures, times = _validate_inputs(L, m, Ts, ts, imaginary)
+    temperatures, times = _validate_inputs(L, m, Ts, ts, imaginary, direction)
     if not times.size:
         return np.empty((0, temperatures.size), dtype=float if imaginary else complex)
     sectors, logs = _full_ensemble(L, m, temperatures)
-    return _uniform_connected(sectors, logs, times, imaginary)
+    return _uniform_connected(sectors, logs, times, imaginary, direction)
 
 
-def local_connected_autocorrelation(L, m, Ts, ts, imaginary=False):
-    """Return L^-1 sum_j [<Z_j(t) Z_j(0)> - <Z_j>^2] in the full Gibbs state.
+def local_connected_autocorrelation(L, m, Ts, ts, imaginary=False, *, direction="zz"):
+    """Return L^-1 sum_j [<A_j(t) A_j(0)> - <A_j>^2] in the full Gibbs state.
 
     Parameters, units, validation and output layout match
     average_connected_autocorrelation. ALL initial and intermediate momentum sectors
-    are included. In particular C(0)=1-<Z_1>^2, and at finite positive T the
-    imaginary-time result obeys C(tau)=C(1/T-tau).
+    are included. A_j=Z_j for direction="zz" and P_{j-1} X_j P_{j+1} for "xx".
+    Thus C_ZZ(0)=1-<Z_j>^2, while C_XX(0)=<P_{j-1} P_{j+1}>-<A_j>^2.
+    At finite positive T the imaginary-time result obeys C(tau)=C(1/T-tau).
 
-    Define B_q = L^-1 sum_j exp(+2 pi i q j/L) Z_j. For this project's
-    translation convention B_q maps k to (k+q)%L. Its orbit-diagonal action
-    gives those matrix elements between translation-only bases. The raw
+    Define B_q = L^-1 sum_j exp(+2 pi i q j/L) A_j. For this project's
+    translation convention B_q maps k to (k+q)%L. ZZ uses its orbit-diagonal
+    action; XX uses Op_shift_sector between translation-only bases. The raw
     local correlator sums w_kn |<k+q,r|B_q|k,n>|^2 exp(s*t*(E_kn-E_{k+q,r})),
     s=i or 1, over k,q,n,r with globally normalized weights.
 
     The q=0 contribution uses the centered uniform operator M-<M> to avoid
     subtracting the disconnected term numerically. Other q components are
-    unchanged by centering Z_j-<Z_j>. For every unordered pair of
+    unchanged by centering A_j-<A_j>. For every unordered pair of
     different momentum blocks, compute the matrix elements only once:
     B_{-q}=B_q.dagger gives the reverse transition strengths by transposition.
     Complex-conjugate unordered pairs {k,k'} and {-k,-k'} have identical
@@ -408,16 +431,16 @@ def local_connected_autocorrelation(L, m, Ts, ts, imaginary=False):
 
     Method: https://quspin.github.io/QuSpin/examples/example19.html
     """
-    return connected_autocorrelation(L, m, Ts, ts, imaginary)[1]
+    return connected_autocorrelation(L, m, Ts, ts, imaginary, direction=direction)[1]
 
 
-def connected_autocorrelation(L, m, Ts, ts, imaginary=False):
+def connected_autocorrelation(L, m, Ts, ts, imaginary=False, *, direction="zz"):
     """Return (average, local) connected correlations with shared diagonalization.
 
     Parameters and full-PXP Gibbs reference match average_connected_autocorrelation.
-    The first matrix is <M(t) M(0)> - <M>^2 for M=sum_j Z_j/L; the second
-    is L^-1 sum_j [<Z_j(t) Z_j(0)> - <Z_j>^2]. Both have shape
-    (len(ts), number of temperatures), including when Ts is a scalar.
+    The first matrix is <M(t) M(0)> - <M>^2 for M=sum_j A_j/L; the second
+    is L^-1 sum_j [<A_j(t) A_j(0)> - <A_j>^2], with A_j selected by direction.
+    Both have shape (len(ts), number of temperatures), including scalar Ts.
     Both are complex for real time and real for imaginary time.
 
     Compute all independent momentum eigensystems, global thermal weights
@@ -431,11 +454,11 @@ def connected_autocorrelation(L, m, Ts, ts, imaginary=False):
     >>> average.shape, local.shape
     ((3, 2), (3, 2))
     """
-    temperatures, times = _validate_inputs(L, m, Ts, ts, imaginary)
-    return _connected_for_grids(L, m, temperatures, ((times, imaginary),))[0]
+    temperatures, times = _validate_inputs(L, m, Ts, ts, imaginary, direction)
+    return _connected_for_grids(L, m, temperatures, ((times, imaginary, direction),))[0]
 
 
-def connected_autocorrelation_both_times(L, m, Ts, ts, taus):
+def connected_autocorrelation_both_times(L, m, Ts, ts, taus, *, direction="zz"):
     """Return ((average_real, local_real), (average_imaginary, local_imaginary)).
 
     Conventions and validation match connected_autocorrelation. ts and taus
@@ -452,21 +475,43 @@ def connected_autocorrelation_both_times(L, m, Ts, ts, taus):
     operator matrix elements and diagonal variance are recomputed per domain.
     Both grids may be empty; if both are empty, no diagonalization is performed.
     """
-    temperatures, times = _validate_inputs(L, m, Ts, ts, False)
+    temperatures, times = _validate_inputs(L, m, Ts, ts, False, direction)
     _, imaginary_times = prepare_time_grid(temperatures, taus, True)
     return _connected_for_grids(
-        L, m, temperatures, ((times, False), (imaginary_times, True)),
+        L, m, temperatures, ((times, False, direction), (imaginary_times, True, direction)),
     )
 
 
+def imaginary_connected_autocorrelations(L, m, Ts, taus):
+    """Return (actual_taus, (average_zz, local_zz), (average_xx, local_xx)).
+
+    All arrays have axes (time, temperature). Conventions match
+    connected_autocorrelation(..., imaginary=True). Normalize the time grid
+    once and share all eigensystems and Gibbs weights between ZZ and XX.
+    Each direction's operator matrix elements are evaluated once; the local
+    correlation reuses its uniform contribution. Empty taus skips ED.
+    """
+    temperatures, times = _validate_inputs(L, m, Ts, taus, True, "zz")
+    zz, xx = _connected_for_grids(
+        L, m, temperatures, ((times, True, "zz"), (times, True, "xx")),
+    )
+    return times, zz, xx
+
+
 if __name__ == "__main__":
+    import argparse
     import matplotlib.pyplot as plt
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direction", choices=("zz", "xx"), default="zz")
+    args = parser.parse_args()
 
     L, m = 20, 0.2
     Ts = np.linspace(0.0, 1.0, 6)
     ts = np.linspace(0.0, 100.0, 101)
 
-    corrs = local_connected_autocorrelation(L, m, Ts, ts, imaginary=False)
+    corrs = local_connected_autocorrelation(L, m, Ts, ts, imaginary=False,
+                                          direction=args.direction)
 
     fig, ax = plt.subplots()
     for i, T in enumerate(Ts):

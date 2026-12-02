@@ -1,4 +1,4 @@
-"""Scan full-ensemble PXP correlations with one spawned task per (L, m).
+"""Scan imaginary-time connected ZZ and XX correlations, one task per (L, m).
 
     python pxp_model/pxp_autocorrelation_scan.py --config path/to/scan.toml
 
@@ -10,6 +10,9 @@ ms tables accept critical=true to append 0.655; temperatures tables accept
 zero=true to append 0.0. Both default to false and skip values already present.
 ms and temperatures are sorted in ascending order after expansion and additions;
 sizes and time grids retain their input order.
+Every parameter point computes both ZZ and XX in imaginary time only.
+XX uses the projected Pauli operator P_{j-1} X_j P_{j+1}; both average and
+local correlations subtract the corresponding global thermal mean squared.
 workers and threads control LOCAL process count and BLAS/OpenMP threads per
 process. Thread limits are inherited before workers import NumPy/QuSpin.
 No additional pools are created for temperatures, times or momentum blocks.
@@ -46,18 +49,18 @@ for config.toml, then verify the config, rank count and Slurm job/step IDs.
 Hidden .rank_<rank> files reject duplicate rank launches; do not remove them.
 
 Each NPZ contains L, m, m_index (zero-based index into ms), temperatures,
-real_times, imaginary_times_input, imaginary_times,
-elapsed_seconds, and six float64 correlation matrices:
-average_real_time_real, average_real_time_imag,
-local_real_time_real, local_real_time_imag,
-average_imaginary_time, local_imaginary_time.
+imaginary_times_input, imaginary_times, elapsed_seconds,
+and four float64 connected correlation matrices:
+average_imaginary_time_zz, local_imaginary_time_zz,
+average_imaginary_time_xx, local_imaginary_time_xx.
 Every matrix has axes (time, temperature), with times in configured order and
 temperatures in ascending order.
 imaginary_times now stores the actual 2D tau grid with the same axes;
 imaginary_times_input stores the original 1D TOML grid.
-Both observables and both time domains share eigensystems and Gibbs weights.
-Real and imaginary time reuse the same calculation functions, recomputing
-operator matrix elements. Eigenvectors remain inside the worker and are not saved.
+Both directions share eigensystems, Gibbs weights and the normalized time grid.
+Each direction's operator matrix elements are evaluated once; its local result
+reuses the average contribution. Eigenvectors stay in the worker and are not saved.
+The TOML no longer accepts real_times or direction; remove these obsolete keys.
 """
 
 import argparse
@@ -136,7 +139,7 @@ def load_config(path):
     path = Path(path).resolve()
     source = path.read_text(encoding="utf-8-sig")
     config = tomllib.loads(source)
-    grids = ("sizes", "ms", "temperatures", "real_times", "imaginary_times")
+    grids = ("sizes", "ms", "temperatures", "imaginary_times")
     unknown = config.keys() - set(grids) - {"workers", "threads", "output_dir", "memory_gib"}
     if unknown:
         raise ValueError(f"Unknown config keys: {', '.join(sorted(unknown))}")
@@ -189,12 +192,12 @@ def estimate_point_memory(L, config):
     buffers = 128 * max(dimensions)**2
     basis = 64 * L * max(dimensions)
     # Up to 256 queries in _spectral_correlation, without importing NumPy here.
-    queries = min(256, max(len(config["real_times"]),
-                           len(config["imaginary_times"]) * len(config["temperatures"])))
+    time_queries = len(config["imaginary_times"]) * len(config["temperatures"])
+    queries = min(256, time_queries)
     spectral = 128 * max(dimensions) * queries
     thermal = 64 * sum(dimensions) * len(config["temperatures"])
-    outputs = ((64 * len(config["real_times"]) + 48 * len(config["imaginary_times"]))
-               * len(config["temperatures"]))
+    # Four result matrices, actual taus and correlation/compression temporaries.
+    outputs = 64 * time_queries
     return 1.25 * (eigenvectors + buffers + basis + spectral + thermal + outputs) + _PROCESS_MEMORY
 
 
@@ -309,27 +312,22 @@ def prepare_output(output_dir, source, rank, ranks):
     (output_dir / f".rank_{rank:04d}").touch(exist_ok=False)
 
 
-def run_point(L, m_index, m, temperatures, real_times, imaginary_times, output_dir):
+def run_point(L, m_index, m, temperatures, imaginary_times, output_dir):
     """Compute and atomically save one parameter point; return only its path."""
     # Keep these imports inside the worker, after inherited thread limits apply.
     import numpy as np
     if __package__:
-        from .pxp_autocorrelation import connected_autocorrelation_both_times, prepare_time_grid
+        from .pxp_autocorrelation import imaginary_connected_autocorrelations
     else:
-        from pxp_autocorrelation import connected_autocorrelation_both_times, prepare_time_grid
+        from pxp_autocorrelation import imaginary_connected_autocorrelations
 
     started = perf_counter()
-    _, actual_imaginary_times = prepare_time_grid(temperatures, imaginary_times, imaginary=True)
-    (average_real, local_real), (average_imaginary, local_imaginary) = (
-        connected_autocorrelation_both_times(L, m, temperatures, real_times, imaginary_times)
+    actual_imaginary_times, zz, xx = imaginary_connected_autocorrelations(
+        L, m, temperatures, imaginary_times,
     )
     arrays = dict(
-        average_real_time_real=average_real.real,
-        average_real_time_imag=average_real.imag,
-        local_real_time_real=local_real.real,
-        local_real_time_imag=local_real.imag,
-        average_imaginary_time=average_imaginary,
-        local_imaginary_time=local_imaginary,
+        average_imaginary_time_zz=zz[0], local_imaginary_time_zz=zz[1],
+        average_imaginary_time_xx=xx[0], local_imaginary_time_xx=xx[1],
     )
     if any(not np.all(np.isfinite(values)) for values in arrays.values()):
         raise FloatingPointError(f"Nonfinite correlation at L={L}, m={m!r}")
@@ -345,7 +343,7 @@ def run_point(L, m_index, m, temperatures, real_times, imaginary_times, output_d
                 raise FileExistsError(f"Result already exists: {path}")
             np.savez_compressed(
                 handle, L=L, m=m, m_index=m_index, temperatures=temperatures,
-                real_times=real_times, imaginary_times=actual_imaginary_times,
+                imaginary_times=actual_imaginary_times,
                 imaginary_times_input=imaginary_times,
                 elapsed_seconds=perf_counter() - started, **arrays,
             )
@@ -373,7 +371,7 @@ def _run_points(config, points, output_dir, workers, rank, budget, estimates):
                     break
                 L, m_index, m = queued.pop(eligible)
                 future = pool.submit(run_point, L, m_index, m, config["temperatures"],
-                                     config["real_times"], config["imaginary_times"], output_dir)
+                                     config["imaginary_times"], output_dir)
                 futures[future] = (L, m)
             if not futures:
                 raise RuntimeError("No queued point fits the memory budget including idle workers")
@@ -423,6 +421,7 @@ def main():
     output_dir = config["output_dir"] / (args.run_id or stamp)
     prepare_output(output_dir, source, rank, ranks)
     print(f"Rank={rank}/{ranks}, local tasks={len(points)}/{total}, "
+          "imaginary-time ZZ+XX, "
           f"temperatures={len(config['temperatures'])}, "
           f"workers={workers}, threads/worker={threads}", flush=True)
     print(f"Output directory: {output_dir}", flush=True)

@@ -93,6 +93,48 @@ class BothTimeDomainsTest(unittest.TestCase):
                     self.assertEqual(value.dtype, baseline.dtype)
 
 
+class ImaginaryDirectionsTest(unittest.TestCase):
+    def test_scan_shares_ed_weights_and_time_grid_without_real_time_work(self):
+        temperatures, taus = [0., .5, np.inf], [0., .2, 1.]
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(correlation, "_momentum_eigensystems",
+                          wraps=correlation._momentum_eigensystems) as diagonalize, \
+             patch.object(correlation, "_thermal_log_weights",
+                          wraps=correlation._thermal_log_weights) as weights, \
+             patch.object(correlation, "prepare_time_grid",
+                          wraps=correlation.prepare_time_grid) as grid, \
+             patch.object(correlation, "_spectral_correlation",
+                          wraps=correlation._spectral_correlation) as spectral:
+            path = scan.run_point(6, 0, .2, temperatures, taus, directory)
+            diagonalize.assert_called_once()
+            weights.assert_called_once()
+            grid.assert_called_once()
+            self.assertTrue(spectral.call_count > 0)
+            self.assertTrue(all(call.args[-1] is True for call in spectral.call_args_list))
+            with np.load(path, allow_pickle=False) as saved:
+                for direction in ("zz", "xx"):
+                    expected = correlation.connected_autocorrelation(
+                        6, .2, temperatures, taus, True, direction=direction)
+                    for name, baseline in zip(("average", "local"), expected):
+                        np.testing.assert_allclose(saved[f"{name}_imaginary_time_{direction}"],
+                                                   baseline, atol=3e-12)
+
+    def test_empty_times_and_invalid_inputs_skip_ed(self):
+        with patch.object(correlation, "_momentum_eigensystems") as diagonalize:
+            times, zz, xx = correlation.imaginary_connected_autocorrelations(4, .2, [0., .5], [])
+            for array in (times, *zz, *xx):
+                self.assertEqual(array.shape, (0, 2))
+                self.assertEqual(array.dtype, np.float64)
+            self.assertIsNot(zz[0], xx[0])
+            for overrides in (dict(L=1), dict(m=np.nan), dict(Ts=-1), dict(taus=[np.inf]),
+                              dict(taus=[-1., 0.])):
+                args = dict(L=4, m=.2, Ts=.5, taus=[0., 1.])
+                args.update(overrides)
+                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                    correlation.imaginary_connected_autocorrelations(**args)
+            diagonalize.assert_not_called()
+
+
 class AutocorrelationScanTest(unittest.TestCase):
     def setUp(self):
         # Keep numerical tests small regardless of the production scan grids.
@@ -100,7 +142,6 @@ class AutocorrelationScanTest(unittest.TestCase):
         self.template = f'''sizes = [4, 6]
 ms = [0.0, 0.2]
 temperatures = [{temperatures}]
-real_times = [0.0, 0.1, 1.0, 10.0]
 imaginary_times = [0.0, 0.1, 0.5, 1.0]
 workers = 2
 threads = 1
@@ -133,7 +174,7 @@ output_dir = "data/autocorrelation"
                 ("0.01, 0.02", "-0.01, 0.02"),
                 ("0.01, 0.02", "nan, 0.02"),
                 ("0.01, 0.02", "-inf, 0.02"),
-                ("real_times = [0.0, 0.1, 1.0, 10.0]", "real_times = []"),
+                ("imaginary_times = [0.0, 0.1, 0.5, 1.0]", "imaginary_times = []"),
                 ("imaginary_times = [0.0, 0.1, 0.5, 1.0]", "imaginary_times = [inf]"),
                 ("workers = 2", "workers = 0"),
                 ("threads = 1", "threads = true"),
@@ -150,6 +191,13 @@ output_dir = "data/autocorrelation"
             config, _ = scan.load_config(self.write_config(directory, valid))
             self.assertEqual(config["temperatures"][0], 0.)
             self.assertEqual(config["temperatures"][-1], np.inf)
+
+    def test_obsolete_real_time_and_direction_options_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for option in ('real_times = [0.0]', 'direction = "xx"'):
+                path = self.write_config(directory, self.template + option + "\n")
+                with self.subTest(option=option), self.assertRaisesRegex(ValueError, "Unknown config keys"):
+                    scan.load_config(path)
 
     def test_task_granularity_and_thread_limits(self):
         def completed(*args):
@@ -204,15 +252,14 @@ output_dir = "data/autocorrelation"
             self.assertEqual((config["workers"], config["threads"]), (1, 1))
             self.assertEqual(config["output_dir"], Path(directory).resolve() / "data/autocorrelation")
             missing = "\n".join(line for line in source.splitlines()
-                                if not line.startswith(("ms =", "real_times =")))
-            with self.assertRaisesRegex(ValueError, "Missing config keys: ms, real_times"):
+                                if not line.startswith(("ms =", "imaginary_times =")))
+            with self.assertRaisesRegex(ValueError, "Missing config keys: imaginary_times, ms"):
                 scan.load_config(self.write_config(directory, missing))
 
     def test_range_tables_expand_with_inclusive_endpoints(self):
         source = '''sizes = [4, 6]
 ms = { start = 0.0, stop = 1.0, length = 51 }
 temperatures = { start = 0.0, stop = 10.0, length = 101, scale = "linear" }
-real_times = { start = -1, stop = 4, length = 201, scale = "log10" }
 imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
 '''
         with tempfile.TemporaryDirectory() as directory:
@@ -221,7 +268,6 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
         for key, expected in (
             ("ms", np.linspace(0, 1, 51)),
             ("temperatures", np.linspace(0, 10, 101)),
-            ("real_times", np.logspace(-1, 4, 201)),
             ("imaginary_times", np.logspace(-1, 4, 201)),
         ):
             self.assertEqual(len(config[key]), len(expected))
@@ -246,7 +292,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
 
     def test_only_fields_and_temperatures_are_sorted(self):
         values = [2, 0, 1]
-        for name in ("ms", "temperatures", "real_times", "imaginary_times"):
+        for name in ("ms", "temperatures", "imaginary_times"):
             with self.subTest(name=name):
                 expected = [0, 1, 2] if name in ("ms", "temperatures") else values
                 self.assertEqual(scan.config_grid(values, name), expected)
@@ -273,7 +319,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
                 with self.subTest(name=name, invalid=invalid), \
                      self.assertRaisesRegex(ValueError, f"{name}.{option} must be a boolean"):
                     scan.config_grid(dict(start=0, stop=1, length=2, **{option: invalid}), name)
-            for other in ("temperatures" if name == "ms" else "ms", "real_times", "imaginary_times"):
+            for other in ("temperatures" if name == "ms" else "ms", "imaginary_times"):
                 with self.subTest(name=other, option=option), self.assertRaises(ValueError):
                     scan.config_grid(dict(start=0, stop=1, length=2, **{option: True}), other)
 
@@ -365,15 +411,18 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
     def test_saved_times_include_zero_and_infinite_temperatures(self):
         temperatures, times = [0., 1., np.inf], [.1, 1e4]
         with tempfile.TemporaryDirectory() as directory:
-            path = scan.run_point(4, 0, .2, temperatures, [0., .1], times, directory)
+            path = scan.run_point(4, 0, .2, temperatures, times, directory)
             self.assertEqual(path.parent, Path(directory) / "L=4")
             with np.load(path, allow_pickle=False) as saved:
                 np.testing.assert_array_equal(saved["imaginary_times_input"], times)
                 np.testing.assert_allclose(saved["imaginary_times"], [[.1, 5e-6, 0.], [1e4, .5, 0.]], atol=1e-16)
-                for column, T in enumerate(temperatures):
-                    expected = correlation.connected_autocorrelation(4, .2, T, times, True)
-                    for name, baseline in zip(("average", "local"), expected):
-                        np.testing.assert_allclose(saved[f"{name}_imaginary_time"][:, column], baseline[:, 0], atol=3e-12)
+                for direction in ("zz", "xx"):
+                    for column, T in enumerate(temperatures):
+                        expected = correlation.connected_autocorrelation(
+                            4, .2, T, times, True, direction=direction)
+                        for name, baseline in zip(("average", "local"), expected):
+                            np.testing.assert_allclose(saved[f"{name}_imaginary_time_{direction}"][:, column],
+                                                       baseline[:, 0], atol=3e-12)
 
     def test_bad_slurm_environment_and_run_id_fail_before_pool(self):
         for environment in (
@@ -427,7 +476,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
             run = config["output_dir"] / "six-ranks"
             saved_config, saved_source = scan.load_config(run / "config.toml")
             self.assertEqual(saved_source, source)
-            for key in ("sizes", "ms", "temperatures", "real_times", "imaginary_times"):
+            for key in ("sizes", "ms", "temperatures", "imaginary_times"):
                 self.assertEqual(saved_config[key], config[key])
             expected = {
                 run / f"L={L}" / f"autocorrelation_L={L}_m_index={index:04d}.npz": (L, index, m)
@@ -445,12 +494,14 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
                     L, m = int(saved["L"]), float(saved["m"])
                     self.assertEqual((L, int(saved["m_index"]), m), expected[path])
                     self.assertEqual(path.parent.name, f"L={L}")
-                    real, imaginary = correlation.connected_autocorrelation_both_times(
-                        L, m, config["temperatures"], config["real_times"], config["imaginary_times"])
-                    for name, real_values, imaginary_values in zip(("average", "local"), real, imaginary):
-                        np.testing.assert_allclose(saved[f"{name}_real_time_real"], real_values.real, atol=3e-12)
-                        np.testing.assert_allclose(saved[f"{name}_real_time_imag"], real_values.imag, atol=3e-12)
-                        np.testing.assert_allclose(saved[f"{name}_imaginary_time"], imaginary_values, atol=3e-12)
+                    self.assertFalse(any("real_time" in key for key in saved.files))
+                    for direction in ("zz", "xx"):
+                        expected_traces = correlation.connected_autocorrelation(
+                            L, m, config["temperatures"], config["imaginary_times"], True,
+                            direction=direction)
+                        for name, values in zip(("average", "local"), expected_traces):
+                            np.testing.assert_allclose(saved[f"{name}_imaginary_time_{direction}"],
+                                                       values, atol=3e-12)
             before = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
             for rank in (0, 1, 5):
                 retry = subprocess.run(command, env=dict(base_env, SLURM_NTASKS="6", SLURM_PROCID=str(rank)),
@@ -490,36 +541,33 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
                     self.assertEqual(path.parent.name, f"L={L}")
                     seen.add((L, m))
                     self.assertEqual(m, config["ms"][int(saved["m_index"])])
-                    for name in ("temperatures", "real_times"):
-                        np.testing.assert_array_equal(saved[name], config[name])
+                    np.testing.assert_array_equal(saved["temperatures"], config["temperatures"])
                     np.testing.assert_array_equal(saved["imaginary_times_input"], config["imaginary_times"])
                     fractions = np.array(config["imaginary_times"]) / max(config["imaginary_times"])
                     np.testing.assert_array_equal(saved["imaginary_times"],
                                                   fractions[:, None] * .5 / np.array(config["temperatures"]))
-                    for imaginary, grid in ((False, "real_times"), (True, "imaginary_times")):
-                        if imaginary:
-                            columns = [correlation.connected_autocorrelation(
-                                L, m, T, config[grid], True) for T in config["temperatures"]]
-                            expected = tuple(np.concatenate([column[i] for column in columns], axis=1)
-                                             for i in (0, 1))
-                        else:
-                            expected = correlation.connected_autocorrelation(
-                                L, m, config["temperatures"], config[grid], False)
+                    self.assertEqual(set(saved.files), {
+                        "L", "m", "m_index", "temperatures", "imaginary_times_input", "imaginary_times",
+                        "elapsed_seconds", "average_imaginary_time_zz", "local_imaginary_time_zz",
+                        "average_imaginary_time_xx", "local_imaginary_time_xx",
+                    })
+                    for direction in ("zz", "xx"):
+                        columns = [correlation.connected_autocorrelation(
+                            L, m, T, config["imaginary_times"], True, direction=direction)
+                            for T in config["temperatures"]]
+                        expected = tuple(np.concatenate([column[i] for column in columns], axis=1)
+                                         for i in (0, 1))
                         for observable, baseline in zip(("average", "local"), expected):
-                            if imaginary:
-                                actual = saved[f"{observable}_imaginary_time"]
-                            else:
-                                actual = (saved[f"{observable}_real_time_real"]
-                                          + 1j * saved[f"{observable}_real_time_imag"])
+                            actual = saved[f"{observable}_imaginary_time_{direction}"]
                             np.testing.assert_allclose(actual, baseline, atol=3e-12)
-                            self.assertEqual(actual.shape, (len(config[grid]), 100))
+                            self.assertEqual(actual.shape, (len(config["imaginary_times"]), 100))
                     for name in saved.files:
                         self.assertFalse(np.iscomplexobj(saved[name]))
             self.assertEqual(seen, {(L, m) for L in config["sizes"] for m in config["ms"]})
 
     def test_existing_result_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
-            args = (4, 0, .2, [1.], [0.], [0.], directory)
+            args = (4, 0, .2, [1.], [0.], directory)
             path = scan.run_point(*args)
             before = path.read_bytes()
             with self.assertRaises(FileExistsError):
@@ -530,7 +578,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
     def test_competing_writer_cannot_remove_active_temporary_file(self):
         save = np.savez_compressed
         with tempfile.TemporaryDirectory() as directory:
-            args = (4, 0, .2, [1.], [0.], [0.], directory)
+            args = (4, 0, .2, [1.], [0.], directory)
 
             def competing_save(handle, **arrays):
                 with self.assertRaises(FileExistsError):
@@ -548,7 +596,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(np, "savez_compressed", side_effect=OSError("write failed")), \
                  self.assertRaisesRegex(OSError, "write failed"):
-                scan.run_point(4, 0, .2, [1.], [0.], [0.], directory)
+                scan.run_point(4, 0, .2, [1.], [0.], directory)
             self.assertEqual(list((Path(directory) / "L=4").iterdir()), [])
 
     def test_successful_write_does_not_unlink_a_later_writers_temporary_file(self):
@@ -562,7 +610,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
 
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(Path, "replace", autospec=True, side_effect=publish_then_compete):
-            path = scan.run_point(4, 0, .2, [1.], [0.], [0.], directory)
+            path = scan.run_point(4, 0, .2, [1.], [0.], directory)
             self.assertTrue(path.is_file())
             self.assertEqual(path.with_suffix(".npz.tmp").read_bytes(), b"next writer")
 

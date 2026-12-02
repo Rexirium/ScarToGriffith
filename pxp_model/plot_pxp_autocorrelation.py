@@ -11,6 +11,9 @@ Read ten m points from the saved scan, with spacing 0.02 near m=0.655.
 --xscale and --yscale accept log10 (default) or linear independently.
 Logarithmic correlation axes show 1e-12 <= C <= 1; linear axes fit the data.
 Use saved actual imaginary_times for the horizontal coordinates.
+--direction zz (default) or xx selects one of the new scan's two directions.
+Older single-direction NPZ files remain readable in their recorded direction
+(ZZ when metadata is absent). XX output filenames include an _xx suffix.
 At T>0 both panels span all displayed times; at T=0 the average panel shows
 0.1 <= tau <= 1e3 while the local panel spans all displayed times.
 Nonpositive times/correlations are masked only on the corresponding log axis.
@@ -78,10 +81,12 @@ def fit_decay_models(tau, trace):
 
 
 def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
-                         xscale="log10", yscale="log10", fitting=True):
+                         xscale="log10", yscale="log10", fitting=True, direction="zz"):
     """Select by index, value or first column; return figure, fits and saved T."""
     if xscale not in ("log10", "linear") or yscale not in ("log10", "linear"):
         raise ValueError("xscale and yscale must be 'log10' or 'linear'")
+    if direction not in ("zz", "xx"):
+        raise ValueError("direction must be 'zz' or 'xx'")
     if T_index is None:
         T_index = 0
     else:
@@ -125,7 +130,13 @@ def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
                 raise ValueError(f"Nonfinite m or imaginary times: {path}")
             traces = {}
             for observable in OBSERVABLES:
-                values = data[f"{observable}_imaginary_time"]
+                key = f"{observable}_imaginary_time_{direction}"
+                if key not in data:
+                    saved_direction = data["direction"].item() if "direction" in data else "zz"
+                    if saved_direction != direction:
+                        raise ValueError(f"No saved {direction.upper()} correlation: {path}")
+                    key = f"{observable}_imaginary_time"
+                values = data[key]
                 if values.shape != times.shape:
                     raise ValueError(f"{observable} shape differs from imaginary_times: {path}")
                 trace = values[:, column]
@@ -156,7 +167,8 @@ def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
                 for color, (m, column, tau, traces) in enumerate(curves):
                     grid, predicted, fits = fit_decay_models(tau, traces[observable])
                     fit_records.extend(dict(L=L, T_index=column, T=temperature,
-                                            observable=observable, m=m, **fit) for fit in fits)
+                                            direction=direction, observable=observable, m=m, **fit)
+                                       for fit in fits)
                     # White edges keep coincident dashed fits visible over the data.
                     ax.plot(grid, predicted, color=f"C{color}", ls="--", lw=2.2,
                             path_effects=[pe.Stroke(linewidth=4, foreground="white"), pe.Normal()])
@@ -167,7 +179,7 @@ def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
                         "Dashed: best log-space fit", transform=ax.transAxes, fontsize=11)
         handles, labels = axes[0].get_legend_handles_labels()
         fig.legend(handles, labels, ncol=5, fontsize=11, loc="outside lower center")
-        fig.suptitle(f"{HAMILTONIAN}\nPBC, L={L}, T={temperature:g}")
+        fig.suptitle(f"{HAMILTONIAN}\nPBC, L={L}, T={temperature:g}, {direction.upper()}")
     return fig, fit_records, temperature
 
 
@@ -187,6 +199,7 @@ def main():
                         help="Vertical axis scale (default: log10)")
     parser.add_argument("--fitting", choices=("true", "false"), default="true",
                         help="Fit exponential and power-law models and save CSV (default: true)")
+    parser.add_argument("--direction", choices=("zz", "xx"), default="zz")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     output_dir = args.output_dir
@@ -195,16 +208,18 @@ def main():
     try:
         fig, fit_records, temperature = plot_autocorrelation(
             args.data_dir, L=args.L, T=args.T, T_index=args.T_index,
-            xscale=args.xscale, yscale=args.yscale, fitting=args.fitting == "true")
+            xscale=args.xscale, yscale=args.yscale, fitting=args.fitting == "true",
+            direction=args.direction)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
-        output = output_dir / f"pxp_autocorrelation_T={temperature:g}_L={args.L}.png"
+        suffix = "_xx" if args.direction == "xx" else ""
+        output = output_dir / f"pxp_autocorrelation{suffix}_T={temperature:g}_L={args.L}.png"
         fig.savefig(output, dpi=180)
         print(f"Saved {output}")
         if fit_records:
-            fit_output = output_dir / f"pxp_autocorrelation_fits_T={temperature:g}_L={args.L}.csv"
+            fit_output = output_dir / f"pxp_autocorrelation_fits{suffix}_T={temperature:g}_L={args.L}.csv"
             with fit_output.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=fit_records[0].keys())
                 writer.writeheader()
