@@ -15,7 +15,7 @@ temperatures = { start = -2.0, stop = 0.0, length = 51, scale = "log10", zero = 
 # T=0 first, then 101 logarithmically spaced temperatures from 0.01 to 1.0.
 # T=0 selects the ground-state mixture; TOML inf gives infinite temperature.
 real_times = { start = 0.0, stop = 100.0, length = 201, scale = "linear" }
-imaginary_times = { start = 0, stop = 5, length = 201, scale = "log10" }
+imaginary_times = { start = -1, stop = 5, length = 201, scale = "log10" }
 # The correlation functions use tau = ts/max(ts)/(2*T) at T>0.
 # At T=0, ts is used unchanged, giving 0.1..1e4.
 # NPZ imaginary_times is the 2D actual grid (time, temperature).
