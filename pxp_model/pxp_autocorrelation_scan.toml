@@ -9,13 +9,13 @@
 # sizes and time grids retain their order. sizes and ms must not contain duplicates.
 # critical=true appends m=0.655; zero=true appends T=0 (if not already present).
 # Both flags default to false; ms and temperatures are then sorted ascending.
-sizes = [12, 14, 16, 18, 20, 22, 24, 26]
+sizes = [16, 18, 20, 22, 24, 26]
 ms = { start = 0.0, stop = 1.0, length = 51, scale = "linear", critical = true }
-temperatures = { start = -2.0, stop = 0.0, length = 101, scale = "log10", zero = true }
+temperatures = { start = -2.0, stop = 0.0, length = 51, scale = "log10", zero = true }
 # T=0 first, then 101 logarithmically spaced temperatures from 0.01 to 1.0.
 # T=0 selects the ground-state mixture; TOML inf gives infinite temperature.
-real_times = { start = -1, stop = 4, length = 201, scale = "log10" }
-imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
+real_times = { start = 0.0, stop = 100.0, length = 201, scale = "linear" }
+imaginary_times = { start = 0, stop = 5, length = 201, scale = "log10" }
 # The correlation functions use tau = ts/max(ts)/(2*T) at T>0.
 # At T=0, ts is used unchanged, giving 0.1..1e4.
 # NPZ imaginary_times is the 2D actual grid (time, temperature).
@@ -27,8 +27,8 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
 # Per task: 8 workers * 8 threads = 64 CPUs/node (512 over eight nodes).
 # Match submit_autocorrelation.sh's --cpus-per-task and budget RAM per worker.
 # These are starting values, not measured optima. Memory limits concurrency.
-workers = 8
-threads = 8
+workers = 16
+threads = 4
 # Scheduling uses the smaller of this budget (GiB/node) and Slurm's limit.
 # Set this for local runs or if Slurm reports no numeric memory limit (--mem=0).
 # Unknown budgets or individually oversized points fail before creating output.
