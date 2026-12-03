@@ -49,7 +49,7 @@ for config.toml, then verify the config, rank count and Slurm job/step IDs.
 Hidden .rank_<rank> files reject duplicate rank launches; do not remove them.
 
 Each NPZ contains L, m, m_index (zero-based index into ms), temperatures,
-imaginary_times_input, imaginary_times, elapsed_seconds,
+imaginary_times_input, imaginary_times, elapsed_seconds, gap,
 and four float64 connected correlation matrices:
 average_imaginary_time_zz, local_imaginary_time_zz,
 average_imaginary_time_xx, local_imaginary_time_xx.
@@ -58,6 +58,10 @@ temperatures in ascending order.
 imaginary_times now stores the actual 2D tau grid with the same axes;
 imaginary_times_input stores the original 1D TOML grid.
 Both directions share eigensystems, Gibbs weights and the normalized time grid.
+gap is the scalar E1-E0 from the lowest two levels across all momentum sectors,
+counting multiplicity, in Hamiltonian units (Pauli drive coefficient = 1).
+It reuses the computed eigenvalues without another diagonalization, is independent
+of temperature, and retains numerical splittings without a degeneracy threshold.
 Each direction's operator matrix elements are evaluated once; its local result
 reuses the average contribution. Eigenvectors stay in the worker and are not saved.
 The TOML no longer accepts real_times or direction; remove these obsolete keys.
@@ -322,15 +326,15 @@ def run_point(L, m_index, m, temperatures, imaginary_times, output_dir):
         from pxp_autocorrelation import imaginary_connected_autocorrelations
 
     started = perf_counter()
-    actual_imaginary_times, zz, xx = imaginary_connected_autocorrelations(
-        L, m, temperatures, imaginary_times,
+    actual_imaginary_times, zz, xx, gap = imaginary_connected_autocorrelations(
+        L, m, temperatures, imaginary_times, return_gap=True,
     )
     arrays = dict(
         average_imaginary_time_zz=zz[0], local_imaginary_time_zz=zz[1],
         average_imaginary_time_xx=xx[0], local_imaginary_time_xx=xx[1],
     )
-    if any(not np.all(np.isfinite(values)) for values in arrays.values()):
-        raise FloatingPointError(f"Nonfinite correlation at L={L}, m={m!r}")
+    if not np.isfinite(gap) or any(not np.all(np.isfinite(values)) for values in arrays.values()):
+        raise FloatingPointError(f"Nonfinite correlation or gap at L={L}, m={m!r}")
     size_dir = Path(output_dir) / f"L={L}"
     size_dir.mkdir(parents=True, exist_ok=True)
     path = size_dir / f"autocorrelation_L={L}_m_index={m_index:04d}.npz"
@@ -342,7 +346,7 @@ def run_point(L, m_index, m, temperatures, imaginary_times, output_dir):
             if path.exists():
                 raise FileExistsError(f"Result already exists: {path}")
             np.savez_compressed(
-                handle, L=L, m=m, m_index=m_index, temperatures=temperatures,
+                handle, L=L, m=m, m_index=m_index, temperatures=temperatures, gap=gap,
                 imaginary_times=actual_imaginary_times,
                 imaginary_times_input=imaginary_times,
                 elapsed_seconds=perf_counter() - started, **arrays,

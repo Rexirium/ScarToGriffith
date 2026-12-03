@@ -15,6 +15,7 @@ import numpy as np
 
 from .. import pxp_autocorrelation as correlation
 from .. import pxp_autocorrelation_scan as scan
+from .test_pxp_autocorrelation import full_matrices
 
 
 class BothTimeDomainsTest(unittest.TestCase):
@@ -99,6 +100,8 @@ class ImaginaryDirectionsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(correlation, "_momentum_eigensystems",
                           wraps=correlation._momentum_eigensystems) as diagonalize, \
+             patch.object(correlation, "build_hamiltonian",
+                          wraps=correlation.build_hamiltonian) as build, \
              patch.object(correlation, "_thermal_log_weights",
                           wraps=correlation._thermal_log_weights) as weights, \
              patch.object(correlation, "prepare_time_grid",
@@ -107,17 +110,72 @@ class ImaginaryDirectionsTest(unittest.TestCase):
                           wraps=correlation._spectral_correlation) as spectral:
             path = scan.run_point(6, 0, .2, temperatures, taus, directory)
             diagonalize.assert_called_once()
+            self.assertEqual(build.call_count, 4)
             weights.assert_called_once()
             grid.assert_called_once()
             self.assertTrue(spectral.call_count > 0)
             self.assertTrue(all(call.args[-1] is True for call in spectral.call_args_list))
             with np.load(path, allow_pickle=False) as saved:
+                _, H, _ = full_matrices(6, .2)
+                energies = np.linalg.eigvalsh(H)
+                self.assertEqual(saved["gap"].shape, ())
+                self.assertEqual(saved["gap"].dtype, np.float64)
+                self.assertAlmostEqual(float(saved["gap"]), energies[1] - energies[0], places=12)
                 for direction in ("zz", "xx"):
                     expected = correlation.connected_autocorrelation(
                         6, .2, temperatures, taus, True, direction=direction)
                     for name, baseline in zip(("average", "local"), expected):
                         np.testing.assert_allclose(saved[f"{name}_imaginary_time_{direction}"],
                                                    baseline, atol=3e-12)
+
+    def test_gap_matches_full_space_with_empty_time_grid(self):
+        for L, m in ((2, 0.), (3, .2), (5, -.3), (6, 1.)):
+            with self.subTest(L=L, m=m), \
+                 patch.object(correlation, "_momentum_eigensystems",
+                              wraps=correlation._momentum_eigensystems) as diagonalize:
+                times, zz, xx, gap = correlation.imaginary_connected_autocorrelations(
+                    L, m, [0., .5, np.inf], [], return_gap=True)
+                diagonalize.assert_called_once()
+                _, H, _ = full_matrices(L, m)
+                energies = np.linalg.eigvalsh(H)
+                self.assertAlmostEqual(gap, energies[1] - energies[0], places=12)
+                for array in (times, *zz, *xx):
+                    self.assertEqual(array.shape, (0, 3))
+
+    def test_gap_counts_multiplicity_across_all_sectors_without_threshold(self):
+        cases = (
+            ([[7., 8.], [], [-4., -1.], [-2., 3.]], 2.),
+            ([[7., 8.], [], [-4., -3.], [-2., 3.]], 1.),
+            ([[7., 8.], [], [-4., -1.], [-4., 3.]], 0.),
+            ([[7., 8.], [], [0., 1.], [1e-14, 3.]], 1e-14),
+        )
+        for spectra, expected in cases:
+            sectors = [(None, np.array(energies), None, False) for energies in spectra]
+            with self.subTest(spectra=spectra), \
+                 patch.object(correlation, "_momentum_eigensystems", return_value=sectors) as diagonalize:
+                *_, gap = correlation.imaginary_connected_autocorrelations(
+                    4, .2, [0., .5], [], return_gap=True)
+                diagonalize.assert_called_once()
+                self.assertEqual(gap, expected)
+
+    def test_gap_option_preserves_default_result(self):
+        args = (4, .2, [0., .5], [0., .1])
+        original = correlation.imaginary_connected_autocorrelations(*args)
+        with_gap = correlation.imaginary_connected_autocorrelations(*args, return_gap=True)
+        self.assertEqual(len(original), 3)
+        self.assertEqual(len(with_gap), 4)
+        for actual, expected in zip(with_gap, original):
+            np.testing.assert_array_equal(actual, expected)
+
+    def test_nonfinite_gap_is_rejected_before_writing(self):
+        zeros = np.zeros((1, 1))
+        for gap in (np.nan, np.inf):
+            with self.subTest(gap=gap), tempfile.TemporaryDirectory() as directory, \
+                 patch.object(correlation, "imaginary_connected_autocorrelations",
+                              return_value=(zeros, (zeros, zeros), (zeros, zeros), gap)):
+                with self.assertRaisesRegex(FloatingPointError, "Nonfinite.*gap"):
+                    scan.run_point(4, 0, .2, [.5], [0.], directory)
+                self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_empty_times_and_invalid_inputs_skip_ed(self):
         with patch.object(correlation, "_momentum_eigensystems") as diagonalize:
@@ -127,7 +185,8 @@ class ImaginaryDirectionsTest(unittest.TestCase):
                 self.assertEqual(array.dtype, np.float64)
             self.assertIsNot(zz[0], xx[0])
             for overrides in (dict(L=1), dict(m=np.nan), dict(Ts=-1), dict(taus=[np.inf]),
-                              dict(taus=[-1., 0.])):
+                              dict(taus=[-1., 0.]), dict(return_gap="yes"),
+                              dict(L=1, return_gap=True)):
                 args = dict(L=4, m=.2, Ts=.5, taus=[0., 1.])
                 args.update(overrides)
                 with self.subTest(overrides=overrides), self.assertRaises(ValueError):
@@ -548,7 +607,7 @@ imaginary_times = { start = -1, stop = 4, length = 201, scale = "log10" }
                                                   fractions[:, None] * .5 / np.array(config["temperatures"]))
                     self.assertEqual(set(saved.files), {
                         "L", "m", "m_index", "temperatures", "imaginary_times_input", "imaginary_times",
-                        "elapsed_seconds", "average_imaginary_time_zz", "local_imaginary_time_zz",
+                        "elapsed_seconds", "gap", "average_imaginary_time_zz", "local_imaginary_time_zz",
                         "average_imaginary_time_xx", "local_imaginary_time_xx",
                     })
                     for direction in ("zz", "xx"):

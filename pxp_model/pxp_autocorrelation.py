@@ -319,9 +319,11 @@ def _local_from_average(sectors, logs, times, imaginary, average, direction="zz"
     return result
 
 
-def _connected_for_grids(L, m, temperatures, grids):
+def _connected_for_grids(L, m, temperatures, grids, *, return_gap=False):
     """Evaluate validated time grids, preparing the full Gibbs ensemble once."""
     sectors = logs = None
+    if return_gap:
+        sectors, logs = _full_ensemble(L, m, temperatures)
     results = []
     # shortcut: Recompute operators per domain; share them if profiling warrants it.
     for times, imaginary, direction in grids:
@@ -334,6 +336,10 @@ def _connected_for_grids(L, m, temperatures, grids):
         average = _uniform_connected(sectors, logs, times, imaginary, direction)
         local = _local_from_average(sectors, logs, times, imaginary, average, direction)
         results.append((average, local))
+    if return_gap:
+        # The global lowest two levels lie among each sorted block's lowest two.
+        lowest = np.partition(np.concatenate([energies[:2] for _, energies, _, _ in sectors]), 1)
+        results.append(float(lowest[1] - lowest[0]))
     return tuple(results)
 
 
@@ -482,20 +488,27 @@ def connected_autocorrelation_both_times(L, m, Ts, ts, taus, *, direction="zz"):
     )
 
 
-def imaginary_connected_autocorrelations(L, m, Ts, taus):
+def imaginary_connected_autocorrelations(L, m, Ts, taus, *, return_gap=False):
     """Return (actual_taus, (average_zz, local_zz), (average_xx, local_xx)).
 
     All arrays have axes (time, temperature). Conventions match
     connected_autocorrelation(..., imaginary=True). Normalize the time grid
     once and share all eigensystems and Gibbs weights between ZZ and XX.
     Each direction's operator matrix elements are evaluated once; the local
-    correlation reuses its uniform contribution. Empty taus skips ED.
+    correlation reuses its uniform contribution. Empty taus skips ED unless
+    return_gap=True, which appends the scalar E1-E0 to the returned tuple.
+    E0 and E1 are the lowest two eigenvalues across all momentum sectors,
+    counting multiplicity, in Hamiltonian units. No degeneracy threshold is
+    applied, so a numerically split ground doublet retains its small gap.
     """
+    if not isinstance(return_gap, (bool, np.bool_)):
+        raise ValueError("return_gap must be a boolean")
     temperatures, times = _validate_inputs(L, m, Ts, taus, True, "zz")
-    zz, xx = _connected_for_grids(
+    results = _connected_for_grids(
         L, m, temperatures, ((times, True, "zz"), (times, True, "xx")),
+        return_gap=return_gap,
     )
-    return times, zz, xx
+    return (times, *results)
 
 
 if __name__ == "__main__":
