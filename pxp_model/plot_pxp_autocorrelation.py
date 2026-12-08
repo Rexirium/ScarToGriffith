@@ -3,13 +3,16 @@
 Run from the repository root:
     python pxp_model/plot_pxp_autocorrelation.py --L 26 --T 0.1
 
-Requires only NumPy and Matplotlib. Default paths are relative to this script.
+Requires NumPy and Matplotlib; finite-temperature fits also use SciPy.
+Default paths are relative to this script.
 Defaults: L=26 and the first saved temperature when neither selector is given.
 --T_index is a zero-based saved column index and takes precedence over --T.
 --T matches exactly one saved temperature with rtol=1e-10, atol=0.
 Read ten m points from the saved scan, with spacing 0.02 near m=0.655.
 --xscale and --yscale accept log10 (default) or linear independently.
-Logarithmic correlation axes show 1e-12 <= C <= 1; linear axes fit the data.
+At T=0, logarithmic correlation axes show 1e-12 <= C <= 1.
+Finite-temperature logarithmic axes scale to the data and fits;
+linear correlation axes scale to the data.
 Use saved actual imaginary_times for the horizontal coordinates.
 --direction zz (default) or xx selects one of the new scan's two directions.
 Older single-direction NPZ files remain readable in their recorded direction
@@ -17,12 +20,13 @@ Older single-direction NPZ files remain readable in their recorded direction
 At T>0 both panels span all displayed times; at T=0 the average panel shows
 0.1 <= tau <= 1e3 while the local panel spans all displayed times.
 Nonpositive times/correlations are masked only on the corresponding log axis.
-For each trace, compare A*exp(-gamma*tau) and A*tau**(-alpha) on all saved
-finite, positive time/correlation pairs, independently of the display limits,
-minimizing equally weighted squared residuals in ln(C).
-Dashed curves show the model with lower log-space RMSE, only over its fit range.
-Save both models' parameters, scores and selection in a CSV beside the figure.
---fitting false skips both fits, dashed curves and CSV output (default: true).
+For each trace, fit A*exp(-gamma*tau) at T=0 or
+A*cosh(gamma*(tau-beta/2)) at finite T>0, with beta=1/T and gamma>=0 for cosh.
+Use all saved finite, positive time/correlation pairs, independently of display
+limits, minimizing equally weighted squared residuals in ln(C).
+Dashed curves show the temperature-specific fit, only over its fit range.
+Save its parameters and log-space RMSE in a CSV beside the figure.
+--fitting false skips fits, dashed curves and CSV output (default: true).
 Default output: figures/autocorrelation/<data-timestamp>/ beside this script.
 """
 
@@ -48,8 +52,10 @@ OBSERVABLES = {
 }
 
 
-def fit_decay_models(tau, trace):
+def fit_decay_models(tau, trace, T=0):
     """Fit all unmasked finite positive samples, independent of display limits."""
+    if not np.isfinite(T) or T < 0:
+        raise ValueError("Fitting requires finite T >= 0")
     tau = np.asarray(tau, dtype=float)
     trace = np.ma.asarray(trace, dtype=float)
     if tau.ndim != 1 or trace.shape != tau.shape:
@@ -59,25 +65,38 @@ def fit_decay_models(tau, trace):
              & (tau > 0) & (values > 0))
     times, logs = tau[valid], np.log(values[valid])
     if np.unique(times).size < 3:
-        raise ValueError("Need at least three distinct valid times for model comparison")
-    fits = []
-    for model, x in (("exponential", times), ("power_law", np.log(times))):
-        slope, intercept = np.polyfit(x, logs, 1)
-        rmse = float(np.sqrt(np.mean((logs - (intercept + slope * x))**2)))
-        fits.append(dict(model=model, amplitude=float(np.exp(intercept)),
-                         gamma=float(-slope) if model == "exponential" else None,
-                         alpha=float(-slope) if model == "power_law" else None,
-                         rmse_log=rmse, n_points=int(times.size),
-                         tau_min=float(times.min()), tau_max=float(times.max())))
-    best = min(fits, key=lambda fit: fit["rmse_log"])
-    for fit in fits:
-        fit["selected"] = fit is best
+        raise ValueError("Need at least three distinct valid times for fitting")
     grid = np.geomspace(times.min(), times.max(), 400)
-    if best["model"] == "exponential":
-        predicted = best["amplitude"] * np.exp(-best["gamma"] * grid)
+    if T == 0:
+        model = "exponential"
+        slope, log_amplitude = np.polyfit(times, logs, 1)
+        gamma = -slope
+        fitted_logs = log_amplitude - gamma * times
+        predicted_logs = log_amplitude - gamma * grid
     else:
-        predicted = best["amplitude"] * grid**(-best["alpha"])
-    return grid, predicted, fits
+        from scipy.optimize import minimize_scalar
+
+        model = "cosh"
+
+        def log_cosh(t, gamma):
+            x = gamma * (t - 0.5 / T)
+            # Evaluate log(cosh(x)) without overflowing at large beta*gamma.
+            return np.logaddexp(x, -x) - np.log(2.)
+
+        # For fixed gamma, the optimal log(A) is the mean log residual.
+        result = minimize_scalar(lambda gamma: np.var(logs - log_cosh(times, gamma)),
+                                 bracket=(0., 1. / np.ptp(times)))
+        if not result.success:
+            raise ValueError(f"Cosh fit failed: {result.message}")
+        gamma = abs(result.x)
+        log_amplitude = np.mean(logs - log_cosh(times, gamma))
+        fitted_logs = log_amplitude + log_cosh(times, gamma)
+        predicted_logs = log_amplitude + log_cosh(grid, gamma)
+    fit = dict(model=model, amplitude=float(np.exp(log_amplitude)), gamma=float(gamma),
+               rmse_log=float(np.sqrt(np.mean((logs - fitted_logs)**2))),
+               n_points=int(times.size), tau_min=float(times.min()), tau_max=float(times.max()),
+               selected=True)
+    return grid, np.exp(predicted_logs), [fit]
 
 
 def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
@@ -161,22 +180,26 @@ def plot_autocorrelation(data_dir=DEFAULT_DATA_DIR, L=26, T=None, T_index=None,
             for color, (m, column, tau, traces) in enumerate(curves):
                 ax.plot(tau, traces[observable], color=f"C{color}", lw=1.8,
                         label=rf"$m={m:g}$")
-            # Scale linear panels to the data before adding approximate fits.
-            ylim = Y_LIMITS if yscale == "log10" else ax.get_ylim()
+            # Preserve data limits for linear panels before adding approximate fits.
+            ylim = ax.get_ylim()
             if fitting:
                 for color, (m, column, tau, traces) in enumerate(curves):
-                    grid, predicted, fits = fit_decay_models(tau, traces[observable])
+                    grid, predicted, fits = fit_decay_models(tau, traces[observable], T=temperature)
                     fit_records.extend(dict(L=L, T_index=column, T=temperature,
                                             direction=direction, observable=observable, m=m, **fit)
                                        for fit in fits)
                     # White edges keep coincident dashed fits visible over the data.
                     ax.plot(grid, predicted, color=f"C{color}", ls="--", lw=2.2,
                             path_effects=[pe.Stroke(linewidth=4, foreground="white"), pe.Normal()])
+            if yscale == "log10":
+                ylim = Y_LIMITS if temperature == 0 else ax.get_ylim()
             ax.set(xlabel=r"$\tau$", ylabel=label, ylim=ylim, xlim=xlim)
             ax.grid(which="major", color="0.9", linewidth=0.6)
             if fitting:
+                fit_label = (r"$A e^{-\gamma\tau}$" if temperature == 0
+                             else r"$A\cosh[\gamma(\tau-\beta/2)]$, $\beta=1/T$")
                 ax.text(0.04, 0.92 if yscale == "linear" else 0.06,
-                        "Dashed: best log-space fit", transform=ax.transAxes, fontsize=11)
+                        f"Dashed: {fit_label}", transform=ax.transAxes, fontsize=11)
         handles, labels = axes[0].get_legend_handles_labels()
         fig.legend(handles, labels, ncol=5, fontsize=11, loc="outside lower center")
         fig.suptitle(f"{HAMILTONIAN}\nPBC, L={L}, T={temperature:g}, {direction.upper()}")
@@ -198,7 +221,7 @@ def main():
     parser.add_argument("--yscale", choices=("log10", "linear"), default="log10",
                         help="Vertical axis scale (default: log10)")
     parser.add_argument("--fitting", choices=("true", "false"), default="true",
-                        help="Fit exponential and power-law models and save CSV (default: true)")
+                        help="Fit exponential (T=0) or cosh (finite T>0) and save CSV (default: true)")
     parser.add_argument("--direction", choices=("zz", "xx"), default="zz")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()

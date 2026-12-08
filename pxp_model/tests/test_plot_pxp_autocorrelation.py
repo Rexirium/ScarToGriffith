@@ -57,34 +57,52 @@ class AutocorrelationPlotTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "direction"):
                 plot_autocorrelation(directory, direction="yy")
 
-    def test_selects_known_exponential_and_power_law(self):
+    def test_fits_known_exponential_and_cosh_by_temperature(self):
         tau = np.geomspace(.1, 100., 80)
-        for model, values, amplitude, parameter in (
-                ("exponential", .7 * np.exp(-.06 * tau), .7, .06),
-                ("power_law", .2 * tau**(-.6), .2, .6)):
-            with self.subTest(model=model):
-                grid, predicted, fits = fit_decay_models(tau, values)
-                best, = [fit for fit in fits if fit["selected"]]
-                self.assertEqual(best["model"], model)
-                self.assertAlmostEqual(best["amplitude"], amplitude)
-                key = "gamma" if model == "exponential" else "alpha"
-                self.assertAlmostEqual(best[key], parameter)
-                expected = (amplitude * np.exp(-parameter * grid) if model == "exponential"
-                            else amplitude * grid**(-parameter))
-                np.testing.assert_allclose(predicted, expected, rtol=1e-12)
-                self.assertLess(best["rmse_log"], 1e-12)
-                self.assertEqual([fit["n_points"] for fit in fits], [80, 80])
+        for T, amplitude, gamma in ((0., .7, .06), (.005, .2, .06), (.1, .3, 0.)):
+            with self.subTest(T=T):
+                values = (amplitude * np.exp(-gamma * tau) if T == 0
+                          else amplitude * np.cosh(gamma * (tau - .5 / T)))
+                grid, predicted, fits = fit_decay_models(tau, values, T=T)
+                fit, = fits
+                self.assertTrue(fit["selected"])
+                self.assertEqual(fit["model"], "exponential" if T == 0 else "cosh")
+                self.assertAlmostEqual(fit["amplitude"], amplitude)
+                self.assertAlmostEqual(fit["gamma"], gamma)
+                expected = (amplitude * np.exp(-gamma * grid) if T == 0
+                            else amplitude * np.cosh(gamma * (grid - .5 / T)))
+                np.testing.assert_allclose(predicted, expected, rtol=1e-7)
+                self.assertLess(fit["rmse_log"], 1e-8)
+                self.assertEqual(fit["n_points"], 80)
+
+    def test_cosh_fit_avoids_overflow_at_large_beta_gamma(self):
+        tau = np.geomspace(.01, 500., 80)
+        argument = 1.6 * (tau - 500.)
+        values = .5 * (np.exp(-700. + argument) + np.exp(-700. - argument))
+        with np.errstate(over="raise", invalid="raise"):
+            grid, predicted, fits = fit_decay_models(tau, values, T=.001)
+        fit, = fits
+        self.assertAlmostEqual(fit["gamma"], 1.6)
+        np.testing.assert_allclose(fit["amplitude"], np.exp(-700.), rtol=1e-7, atol=0)
+        argument = 1.6 * (grid - 500.)
+        expected = .5 * (np.exp(-700. + argument) + np.exp(-700. - argument))
+        np.testing.assert_allclose(predicted, expected, rtol=1e-7, atol=0)
+
+    def test_fit_rejects_invalid_temperatures(self):
+        for T in (-1., np.nan, np.inf):
+            with self.subTest(T=T), self.assertRaisesRegex(ValueError, "finite T >= 0"):
+                fit_decay_models([1., 2., 3.], [.3, .2, .1], T=T)
 
     def test_uses_valid_samples_beyond_display_limits(self):
         tau = np.array([0., .01, .1, 1., 10., 1e3, 1e5, 2e5, 3e5])
-        values = np.ma.array([0., 2e5, 200., .2, 2e-4, 2e-10, 2e-16, -1., .9],
-                             mask=[False]*8 + [True])
+        values = np.ma.array(200. * np.exp(-5e-4 * tau), mask=[False]*8 + [True])
+        values[7] = -1.
         grid, _, fits = fit_decay_models(tau, values)
-        best, = [fit for fit in fits if fit["selected"]]
-        self.assertEqual(best["model"], "power_law")
-        self.assertAlmostEqual(best["amplitude"], .2)
-        self.assertAlmostEqual(best["alpha"], 3.)
-        self.assertEqual([fit["n_points"] for fit in fits], [6, 6])
+        fit, = fits
+        self.assertEqual(fit["model"], "exponential")
+        self.assertAlmostEqual(fit["amplitude"], 200.)
+        self.assertAlmostEqual(fit["gamma"], 5e-4)
+        self.assertEqual(fit["n_points"], 6)
         np.testing.assert_allclose(grid[[0, -1]], [.01, 1e5])
         with self.assertRaisesRegex(ValueError, "three distinct"):
             fit_decay_models([1., 2., 3., 4.], [0., -1., .2, np.nan])
@@ -105,8 +123,9 @@ class AutocorrelationPlotTest(unittest.TestCase):
                 )
             fig, fits, _ = plot_autocorrelation(directory, T=0)
             self.addCleanup(plt.close, "all")
-            self.assertEqual(len(fits), 40)
+            self.assertEqual(len(fits), 20)
             self.assertEqual(sum(fit["selected"] for fit in fits), 20)
+            self.assertEqual({fit["model"] for fit in fits}, {"exponential"})
             self.assertEqual(len(fig.axes), 2)
             np.testing.assert_allclose(fig.axes[0].get_xlim(), [.1, 100.])
             np.testing.assert_allclose(fig.axes[1].get_xlim(), [.1, 1e3])
@@ -116,6 +135,7 @@ class AutocorrelationPlotTest(unittest.TestCase):
             for observable, ax in zip(("local", "average"), fig.axes):
                 self.assertIsNone(ax.get_legend())
                 self.assertEqual((ax.get_xscale(), ax.get_yscale()), ("log", "log"))
+                self.assertEqual(ax.get_ylim(), (1e-12, 1.))
                 self.assertEqual((ax.xaxis.get_transform().base, ax.yaxis.get_transform().base),
                                  (10, 10))
                 self.assertEqual(len(ax.lines), 20)
@@ -159,6 +179,8 @@ class AutocorrelationPlotTest(unittest.TestCase):
                         self.assertIn(f"L=12, T={T:g}", fig._suptitle.get_text())
                         self.assertEqual({(fit["L"], fit["T_index"], fit["T"]) for fit in fits},
                                          {(12, T_index, T)})
+                        self.assertEqual({fit["model"] for fit in fits},
+                                         {"exponential" if T == 0 else "cosh"})
                         for ax, factor in zip(fig.axes, (1, 12)):
                             line = ax.lines[0]
                             np.testing.assert_allclose(line.get_xdata(), tau / (1 + T))
@@ -182,7 +204,10 @@ class AutocorrelationPlotTest(unittest.TestCase):
             with (output_dir / "pxp_autocorrelation_fits_T=1_L=12.csv").open(
                     newline="", encoding="utf-8") as stream:
                 records = list(csv.DictReader(stream))
-            self.assertEqual(len(records), 40)
+            self.assertEqual(len(records), 20)
+            self.assertEqual({row["model"] for row in records}, {"cosh"})
+            self.assertTrue(all(float(row["gamma"]) >= 0 for row in records))
+            self.assertNotIn("alpha", records[0])
             self.assertEqual({(row["L"], row["T_index"], row["T"]) for row in records},
                              {("12", "1", "1.0")})
 
@@ -217,6 +242,11 @@ class AutocorrelationPlotTest(unittest.TestCase):
                             if yscale == "linear":
                                 self.assertLess(ax.get_ylim()[0], local.min() / factor)
                                 self.assertLess(ax.get_ylim()[1], 1.1 / factor)
+                            else:
+                                positive = np.concatenate([np.ma.compressed(curve.get_ydata())
+                                                           for curve in ax.lines])
+                                self.assertTrue(positive.min() / 2 < ax.get_ylim()[0] < positive.min())
+                                self.assertTrue(positive.max() < ax.get_ylim()[1] < 2 * positive.max())
                         fig.canvas.draw()
                         plt.close(fig)
             for scales in ({"xscale": "invalid"}, {"yscale": "invalid"}):
@@ -333,9 +363,8 @@ class AutocorrelationPlotTest(unittest.TestCase):
                     if fitting == "true":
                         with fit_output.open(newline="", encoding="utf-8") as stream:
                             records = list(csv.DictReader(stream))
-                        self.assertEqual({row["model"] for row in records},
-                                         {"exponential", "power_law"})
-                        self.assertEqual(len(records), 4)
+                        self.assertEqual({row["model"] for row in records}, {"cosh"})
+                        self.assertEqual(len(records), 2)
             with patch("sys.argv", ["plot_pxp_autocorrelation.py", "--fitting", "invalid"]), \
                  patch("sys.stderr"), self.assertRaises(SystemExit) as error:
                 main()
